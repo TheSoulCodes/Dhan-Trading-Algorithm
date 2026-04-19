@@ -9,8 +9,8 @@ from dhan_data.exceptions import DhanDataError
 # os.environ.setdefault("DHAN_CLIENT_ID", "DUMMY_CLIENT_ID")
 # os.environ.setdefault("DHAN_ACCESS_TOKEN", "DUMMY_ACCESS_TOKEN")
 
-def run_rest_examples(dhan: DhanData):
-    print("--- REST API Examples ---")
+def test_rest_api(dhan: DhanData):
+    print("--- REST API Testing ---")
     try:
         # Note: These will fail if dummy credentials are used against the real Dhan API.
         
@@ -34,8 +34,8 @@ def run_rest_examples(dhan: DhanData):
     except Exception as e:
         print(f"Unexpected Error: {e}")
 
-def run_websocket_example(dhan: DhanData):
-    print("\n--- WebSocket Feed Example ---")
+def test_websocket_feed(dhan: DhanData):
+    print("\n--- WebSocket Feed Testing ---")
     
     def on_tick(tick: TickData):
         print(f"[WS] Tick for {tick.security_id}: LTP={tick.last_traded_price}")
@@ -76,7 +76,7 @@ if __name__ == "__main__":
     try:
         dhan = DhanData()
         
-        run_rest_examples(dhan)
-        run_websocket_example(dhan)
+        test_rest_api(dhan)
+        test_websocket_feed(dhan)
     except Exception as e:
         print(f"Failed to initialize: {e}")
