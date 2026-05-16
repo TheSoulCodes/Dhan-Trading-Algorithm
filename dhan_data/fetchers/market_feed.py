@@ -106,6 +106,12 @@ class DhanMarketFeed:
                 for token in tokens:
                     feed_instruments.append((ex_code, str(token)))
 
+            import asyncio
+            try:
+                asyncio.get_event_loop()
+            except RuntimeError:
+                asyncio.set_event_loop(asyncio.new_event_loop())
+
             self._feed = DhanFeed(
                 client_id=self.client_id,
                 access_token=self.config.access_token,
