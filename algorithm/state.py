@@ -13,14 +13,16 @@ class AlgoState(Enum):
 @dataclass
 class TradeContext:
     entry_time: str
-    strike: str
-    option_type: str # "CE" or "PE"
+    strike: str                  # human-readable symbol, e.g. "NIFTY24DEC23500CE"
+    option_security_id: str      # Dhan numeric security_id used on the tick feed
+    option_exchange_segment: str # e.g. "NSE_FNO"
+    option_type: str             # "CE" or "PE"
     timeframe_used: str
     entry_premium: float
     atm_premium_at_entry: float
     vix_at_entry: float
     ema_used: int
-    
+
     # Live tracking fields
     current_sl: float
     sl_level: int = 0

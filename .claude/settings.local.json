@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -c \"import algorithm.core; import algorithm.execution; import algorithm.data_manager; import algorithm.indicators; import algorithm.state; print\\('imports OK'\\)\")",
+      "Bash(echo \"exit=$?\")"
+    ]
+  }
+}

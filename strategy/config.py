@@ -14,7 +14,21 @@ STRIKE_GAP      = 50        # Nifty: 50. Sensex: 100.
 MARKET_OPEN     = "09:15"
 MARKET_CLOSE    = "15:05"
 
+# Dhan security_id for the spot index. Verify against Dhan instrument master
+# (https://images.dhan.co/api-data/api-scrip-master.csv) before going live.
+SPOT_SECURITY_ID_NIFTY      = "13"
+SPOT_SECURITY_ID_SENSEX     = "51"   # BSE SENSEX index — verify before live use
+
+# India VIX security_id (IDX_I segment). TODO: verify against Dhan instrument
+# master — the previously used "26" was almost certainly wrong.
+VIX_SECURITY_ID             = "21"
+VIX_EXCHANGE_SEGMENT        = "IDX_I"
+
 # ── CAPITAL ALLOCATION ───────────────────────────────────────────────────────
+# Total capital base used as the denominator for percentage-based sizing and
+# the daily-loss halt. Override per environment if needed.
+TOTAL_CAPITAL_RUPEES        = 100000.0
+
 # Normal window: 80% of capital deployed.
 # Restricted windows (open + close): 20% of capital.
 CAPITAL_NORMAL_PCT          = 80.0
@@ -68,6 +82,11 @@ TF_FAST         = "1m"
 TF_MODERATE     = "3m"
 TF_SLOW         = "5m"
 HTF_BIAS_TF     = "15m"    # Higher timeframe used for spot direction bias.
+
+# Primary timeframe (in minutes) the state engine evaluates on every closed
+# candle. The data manager still aggregates 1/3/5/15m for indicator lookups,
+# but only this timeframe drives state transitions / cooldown decrement.
+PRIMARY_TIMEFRAME_MIN       = 5
 
 # ── CHOPPY MARKET FILTER ──────────────────────────────────────────────────────
 # Prevents entries when premiums are not moving significantly.

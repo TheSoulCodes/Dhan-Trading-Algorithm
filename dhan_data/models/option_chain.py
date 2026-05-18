@@ -15,7 +15,14 @@ class OptionChainEntry(BaseModel):
     volume: int = Field(..., alias="volume")
     implied_volatility: Optional[float] = Field(None, alias="iv")
     greeks: Optional[OptionGreeks] = None
-    
+
+    # Identifiers needed to subscribe to the option on the live feed. Dhan's
+    # response field naming varies; populate_by_name + the aliases below cover
+    # the variants we have observed.
+    security_id: Optional[str] = Field(None, alias="securityId")
+    exchange_segment: Optional[str] = Field(None, alias="exchangeSegment")
+    trading_symbol: Optional[str] = Field(None, alias="tradingSymbol")
+
     class Config:
         populate_by_name = True
         extra = "allow"

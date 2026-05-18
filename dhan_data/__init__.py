@@ -1,9 +1,8 @@
 import logging
-from .config import get_config, DhanConfig
+from .config import get_config, DhanConfig, configure_logging
 from .fetchers import DhanRestClient, DhanMarketFeed
 from .exceptions import DhanDataError, AuthenticationError, DataFetchError, RateLimitExceededError
 
-# Initialize base logger
 logger = logging.getLogger("dhan_data")
 
 class DhanData:
@@ -35,8 +34,9 @@ __all__ = [
     "DhanData",
     "get_config",
     "DhanConfig",
+    "configure_logging",
     "DhanDataError",
     "AuthenticationError",
     "DataFetchError",
-    "RateLimitExceededError"
+    "RateLimitExceededError",
 ]

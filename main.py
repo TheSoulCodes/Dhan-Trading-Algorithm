@@ -1,13 +1,10 @@
-import os
 import threading
 import time
-from dhan_data import DhanData
+from dhan_data import DhanData, configure_logging
 from dhan_data.models import TickData
 from dhan_data.exceptions import DhanDataError
 
-# Setup dummy credentials for testing (if not in .env)
-# os.environ.setdefault("DHAN_CLIENT_ID", "DUMMY_CLIENT_ID")
-# os.environ.setdefault("DHAN_ACCESS_TOKEN", "DUMMY_ACCESS_TOKEN")
+configure_logging()
 
 def test_rest_api(dhan: DhanData):
     print("--- REST API Testing ---")
