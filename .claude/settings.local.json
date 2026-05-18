@@ -2,7 +2,12 @@
   "permissions": {
     "allow": [
       "Bash(python -c \"import algorithm.core; import algorithm.execution; import algorithm.data_manager; import algorithm.indicators; import algorithm.state; print\\('imports OK'\\)\")",
-      "Bash(echo \"exit=$?\")"
+      "Bash(echo \"exit=$?\")",
+      "WebFetch(domain:dhanhq.co)",
+      "Bash(curl -s --max-time 30 \"https://images.dhan.co/api-data/api-scrip-master.csv\")",
+      "Bash(python -m compileall -q algorithm dhan_data strategy backtest main.py backtest_main.py)",
+      "Bash(python -c ' *)",
+      "Bash(python backtest_main.py --help)"
     ]
   }
 }

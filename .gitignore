@@ -16,3 +16,10 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+
+# Backtest artifacts
+.cache/
+backtest_trades.csv
+smoke_trades.csv
+trades.csv
+daily_stats.csv

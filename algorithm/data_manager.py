@@ -6,6 +6,8 @@ from typing import Callable, Dict, List, Optional
 from dhan_data import DhanData
 from dhan_data.models import TickData
 
+from algorithm.clock import Clock, RealClock
+
 logger = logging.getLogger("algorithm.data_manager")
 
 # Maximum closed candles retained per (instrument, timeframe).
@@ -43,8 +45,9 @@ class DataManager:
     history buffers per (instrument_id, timeframe).
     """
 
-    def __init__(self, data_client: DhanData):
+    def __init__(self, data_client: DhanData, clock: Optional[Clock] = None):
         self.data_client = data_client
+        self.clock: Clock = clock or RealClock()
         self.timeframes = [1, 3, 5, 15]
 
         self.history: Dict[str, Dict[int, List[Candle]]] = defaultdict(lambda: defaultdict(list))
@@ -57,22 +60,21 @@ class DataManager:
         minute_boundary = (ts.minute // tf_min) * tf_min
         return ts.replace(minute=minute_boundary, second=0, microsecond=0)
 
-    @staticmethod
-    def _tick_timestamp(tick: TickData) -> datetime:
+    def _tick_timestamp(self, tick: TickData) -> datetime:
         """Use the tick's own timestamp when available so backtests / replays
-        bucket correctly. Falls back to wall clock on parse failure."""
+        bucket correctly. Falls back to the clock on parse failure."""
         raw = getattr(tick, "last_traded_time", None)
         if raw:
             for fmt in ("%Y-%m-%d %H:%M:%S", "%H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
                 try:
                     parsed = datetime.strptime(raw, fmt)
                     if fmt == "%H:%M:%S":
-                        today = datetime.now()
+                        today = self.clock.now()
                         parsed = parsed.replace(year=today.year, month=today.month, day=today.day)
                     return parsed
                 except ValueError:
                     continue
-        return datetime.now()
+        return self.clock.now()
 
     def _close_candle(self, instrument: str, tf: int, candle: Candle):
         candle.is_closed = True
@@ -115,8 +117,9 @@ class DataManager:
             logger.info(f"Fetching historical data for {security_id} to warm up EMAs...")
             client = self.data_client.rest.client
 
-            today = datetime.now().strftime('%Y-%m-%d')
-            from_date = (datetime.now() - timedelta(days=days)).strftime('%Y-%m-%d')
+            now = self.clock.now()
+            today = now.strftime('%Y-%m-%d')
+            from_date = (now - timedelta(days=days)).strftime('%Y-%m-%d')
 
             res = client.intraday_minute_data(
                 security_id=security_id,

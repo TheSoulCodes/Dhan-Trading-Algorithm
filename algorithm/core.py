@@ -9,6 +9,7 @@ from dhan_data.exceptions import DhanDataError
 from dhan_data.models import TickData
 
 import algorithm.indicators as indicators
+from algorithm.clock import Clock, RealClock
 from algorithm.data_manager import Candle, DataManager
 from algorithm.execution import PaperTrader
 from algorithm.state import AlgoState, TradeContext
@@ -28,18 +29,24 @@ _EXPIRY_WEEKDAYS = {0, 3}
 
 
 class NiftyScalper:
-    def __init__(self, data_client: DhanData):
+    def __init__(
+        self,
+        data_client: DhanData,
+        clock: Optional[Clock] = None,
+        execution: Optional[PaperTrader] = None,
+    ):
         self.data = data_client
+        self.clock: Clock = clock or RealClock()
         self.is_running = False
 
         self.state = AlgoState.WARMUP
         self.trade_context: Optional[TradeContext] = None
         self._state_lock = threading.Lock()
 
-        self.data_manager = DataManager(self.data)
+        self.data_manager = DataManager(self.data, clock=self.clock)
         self.data_manager.on_candle_closed = self.on_candle_closed
 
-        self.execution = PaperTrader()
+        self.execution = execution or PaperTrader()
 
         self.active_subscriptions: Dict[str, List[str]] = {}
 
@@ -96,9 +103,8 @@ class NiftyScalper:
 
     # ------------------------------------------------------------------ helpers
 
-    @staticmethod
-    def _is_expiry_day(now: Optional[datetime] = None) -> bool:
-        now = now or datetime.now()
+    def _is_expiry_day(self, now: Optional[datetime] = None) -> bool:
+        now = now or self.clock.now()
         return now.weekday() in _EXPIRY_WEEKDAYS
 
     def _hard_exit_time(self) -> datetime.time:
@@ -111,7 +117,7 @@ class NiftyScalper:
 
     def _deployed_capital(self, now: Optional[datetime] = None) -> float:
         """Return the capital deployed for the current trading window."""
-        now = now or datetime.now()
+        now = now or self.clock.now()
         t = now.time()
         in_restricted = (
             _within(t, config.RESTRICTED_WINDOW_1_START, config.RESTRICTED_WINDOW_1_END)
@@ -179,8 +185,7 @@ class NiftyScalper:
         if state == AlgoState.SCANNING:
             self._scan_for_entry(candle, timeframe, closes)
         elif state == AlgoState.IN_TRADE:
-            now = datetime.now()
-            if now.time() >= self._hard_exit_time():
+            if self.clock.now().time() >= self._hard_exit_time():
                 self.exit_trade(candle.close, "time_exit")
 
     def _scan_for_entry(self, candle: Candle, timeframe: int, closes: List[float]):
@@ -240,7 +245,7 @@ class NiftyScalper:
         initial_sl = entry_premium * (1 - sl_pct / 100)
 
         ctx = TradeContext(
-            entry_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            entry_time=self.clock.now().strftime("%Y-%m-%d %H:%M:%S"),
             strike=selection["symbol"],
             option_security_id=selection["security_id"],
             option_exchange_segment=selection["exchange_segment"],
@@ -271,7 +276,7 @@ class NiftyScalper:
             self.trade_context = None
             self.active_otm_security_id = ""
 
-        exit_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        exit_time = self.clock.now().strftime("%Y-%m-%d %H:%M:%S")
         self.execution.log_trade(ctx, exit_time, exit_premium, reason)
 
         deployed_cap = self._deployed_capital()
@@ -290,7 +295,7 @@ class NiftyScalper:
         """Pick an OTM call based on VIX-aware strike depth and resolve its
         security_id via the option chain. Returns None if anything is missing."""
         try:
-            expiry = _next_weekly_expiry(datetime.now())
+            expiry = _next_weekly_expiry(self.clock.now())
             chain = self.data.rest.get_option_chain(
                 underlying_security_id=int(self.spot_symbol),
                 underlying_exchange_segment=self.spot_exchange,
