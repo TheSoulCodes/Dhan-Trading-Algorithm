@@ -54,9 +54,13 @@ def main(argv=None) -> int:
         underlying=args.underlying,
     )
     summary = runner.run()
+    report = summary.pop("metrics_report", None)
     print("\n=== Backtest summary ===")
     for k, v in summary.items():
         print(f"{k}: {v}")
+    if report:
+        print("\n--- Performance metrics ---")
+        print(report)
     return 0
 
 

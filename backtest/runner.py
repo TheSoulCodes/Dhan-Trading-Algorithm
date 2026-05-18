@@ -25,12 +25,15 @@ from dhan_data.models import TickData
 from algorithm.clock import SimulatedClock
 from algorithm.core import NiftyScalper
 from algorithm.execution import PaperTrader
+from algorithm.ledger import TradeLedger
 from strategy import config as strat_config
 
 from .client import BacktestClient
+from .costs import CostModel
 from .feed import BacktestFeed
 from .historical import Bars, HistoricalDataCache
 from .instruments import ScripMaster
+from .metrics import compute_metrics, format_report
 from .rest_stub import BacktestRestClient
 
 logger = logging.getLogger("backtest.runner")
@@ -47,12 +50,16 @@ class BacktestRunner:
         to_date: date,
         log_file: str = "backtest_trades.csv",
         underlying: str = "NIFTY",
+        cost_model: Optional[CostModel] = None,
+        ledger_path: Optional[str] = ".cache/backtest_ledger.sqlite3",
     ):
         self.dhan = dhan
         self.from_date = from_date
         self.to_date = to_date
         self.log_file = log_file
         self.underlying = underlying.upper()
+        self.cost_model = cost_model if cost_model is not None else CostModel()
+        self.ledger = TradeLedger(ledger_path, mode="backtest") if ledger_path else None
 
         self.history = HistoricalDataCache(dhan)
         self.scrip_master = ScripMaster()
@@ -119,7 +126,11 @@ class BacktestRunner:
         )
         self.rest.underlying_symbol = self.underlying
         client = BacktestClient(rest=self.rest, feed=self.feed)
-        execution = PaperTrader(log_file=self.log_file)
+        execution = PaperTrader(
+            log_file=self.log_file,
+            cost_model=self.cost_model,
+            ledger=self.ledger,
+        )
         self.algo = NiftyScalper(data_client=client, clock=self.clock, execution=execution)
 
         # Hook callbacks the way ``start()`` would, but without spinning the
@@ -234,12 +245,20 @@ class BacktestRunner:
     # ------------------------------------------------------------------ summary
 
     def _summary(self, execution: PaperTrader) -> Dict[str, object]:
-        return {
+        metrics = compute_metrics(self.log_file)
+        summary: Dict[str, object] = {
             "from": self.from_date.isoformat(),
             "to": self.to_date.isoformat(),
-            "realised_pnl_rupees": round(execution.daily_realised_pnl, 2),
+            "net_pnl_rupees": round(execution.daily_realised_pnl, 2),
+            "gross_pnl_rupees": round(execution.gross_pnl, 2),
+            "charges_rupees": round(execution.total_charges, 2),
+            "wins": execution.wins,
+            "losses": execution.losses,
             "trade_log": self.log_file,
         }
+        if metrics is not None:
+            summary["metrics_report"] = format_report(metrics)
+        return summary
 
 
 # ---------------------------------------------------------------------- helpers

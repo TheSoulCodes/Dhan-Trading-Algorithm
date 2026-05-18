@@ -1,5 +1,6 @@
-from pydantic import BaseModel, Field
 from typing import Optional
+
+from pydantic import BaseModel, ConfigDict, Field
 
 class OptionGreeks(BaseModel):
     delta: Optional[float] = None
@@ -8,6 +9,8 @@ class OptionGreeks(BaseModel):
     vega: Optional[float] = None
 
 class OptionChainEntry(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
     strike_price: float = Field(..., alias="strikePrice")
     option_type: str = Field(..., alias="optionType")  # 'CE' or 'PE'
     last_traded_price: float = Field(..., alias="lastPrice")
@@ -22,7 +25,3 @@ class OptionChainEntry(BaseModel):
     security_id: Optional[str] = Field(None, alias="securityId")
     exchange_segment: Optional[str] = Field(None, alias="exchangeSegment")
     trading_symbol: Optional[str] = Field(None, alias="tradingSymbol")
-
-    class Config:
-        populate_by_name = True
-        extra = "allow"
