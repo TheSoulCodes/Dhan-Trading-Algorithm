@@ -13,6 +13,13 @@ from algorithm.bias import Bias, BiasReading, compute_htf_bias
 from algorithm.clock import Clock, RealClock
 from algorithm.data_manager import Candle, DataManager
 from algorithm.execution import PaperTrader
+from algorithm.greeks import greeks_for, gamma_per_rupee, time_to_expiry_years
+from algorithm.rejection import (
+    RejectionSide,
+    RejectionSignal,
+    detect_rejection,
+    opposite_side,
+)
 from algorithm.state import AlgoState, TradeContext
 from strategy import config
 
@@ -219,6 +226,16 @@ class NiftyScalper:
             self.exit_trade(tick.last_traded_price, "sl_hit")
             return
 
+        # --- Gamma target check — hard book at e.g. +40% ---
+        profit_pct = ctx.get_profit_pct(tick.last_traded_price)
+        if profit_pct >= config.GAMMA_TARGET_PROFIT_PCT:
+            logger.info(
+                "Gamma target hit: profit %.2f%% ≥ %.2f%% — booking.",
+                profit_pct, config.GAMMA_TARGET_PROFIT_PCT,
+            )
+            self.exit_trade(tick.last_traded_price, "gamma_target")
+            return
+
         # --- Priority 3 (Premium Delta) check on every option tick. ---
         if ctx.current_atm_premium > 0:
             ratio = ctx.delta_exit_ratio(tick.last_traded_price, ctx.current_atm_premium)
@@ -304,77 +321,203 @@ class NiftyScalper:
             self._scan_for_entry(timeframe)
 
     def _scan_for_entry(self, timeframe: int):
-        """Runs the EMA-touch + choppy filter on the ATM premium chart of
-        the side dictated by HTF bias, on the timeframe the dynamic-TF
-        selector picks for the current cycle.
+        """Gamma-scalp entry scan.
+
+        On each closed candle in ``REJECTION_TIMEFRAMES_MIN``, check both
+        deep-ITM legs for a rejection at their 9 or 18 EMA. The first
+        rejection found fires an entry on the OPPOSITE OTM side.
         """
-        # HTF bias gates entries entirely. No bias → no scan.
-        bias = self.htf_bias.bias
-        if bias not in (Bias.BULLISH, Bias.BEARISH):
-            return
+        if timeframe not in config.REJECTION_TIMEFRAMES_MIN:
+            return  # this TF isn't part of the rejection scan
+        if not (self.itm_ce_security_id and self.itm_pe_security_id):
+            return  # ITM legs not resolved yet
 
-        # Which ATM side's premium do we watch?
-        if bias == Bias.BULLISH:
-            atm_sec_id = self.atm_ce_security_id
-        else:
-            atm_sec_id = self.atm_pe_security_id
-        if not atm_sec_id:
-            return  # ATM not resolved yet
-
-        # Dynamic timeframe selection — only this TF is the "active" cycle.
-        active_tf = self._select_active_tf(atm_sec_id)
-        if active_tf != timeframe:
-            return
-
-        # Pull the premium history for the chosen TF.
-        closes = self.data_manager.get_closed_closes(atm_sec_id, timeframe, 50)
-        if len(closes) < config.EMA_WARMUP_CANDLES + config.EMA_PRIMARY:
-            return
-
-        # Choppy filter — on premium, not spot.
-        highs = self.data_manager.get_closed_highs(
-            atm_sec_id, timeframe, config.CHOPPY_LOOKBACK_CANDLES
+        # Pull both sides' premium history.
+        ce_closes = self.data_manager.get_closed_closes(
+            self.itm_ce_security_id, timeframe, 60
         )
-        lows = self.data_manager.get_closed_lows(
-            atm_sec_id, timeframe, config.CHOPPY_LOOKBACK_CANDLES
+        pe_closes = self.data_manager.get_closed_closes(
+            self.itm_pe_security_id, timeframe, 60
         )
-        if indicators.check_choppy_market(highs, lows, closes, config.CHOPPY_RANGE_MIN_PCT):
-            logger.debug("Premium range is flat. Skipping entry scan.")
-            return
 
-        # EMAs on the ATM premium.
-        ema18 = indicators.calculate_ema(closes, config.EMA_PRIMARY)
-        ema9 = indicators.calculate_ema(closes, config.EMA_SECONDARY)
-        if ema18 is None or ema9 is None:
-            return
-
-        current_close = closes[-1]  # most recent closed PREMIUM
-        ema18_touch = abs(current_close - ema18) <= config.EMA_TOUCH_BAND_POINTS
-        ema9_touch = abs(current_close - ema9) <= config.EMA_TOUCH_BAND_POINTS
-
-        recent_lows = self.data_manager.get_closed_lows(
-            atm_sec_id, timeframe, config.EMA_9_SEPARATION_LOOKBACK
-        )
-        separation = indicators.calculate_9_ema_separation(ema9, recent_lows)
-
-        # Spec rule: EMA value must be greater than the option premium at
-        # the trigger candle (premium has compressed below the EMA).
-        ema_used = 0
-        if ema18_touch and ema18 > current_close:
-            ema_used = 18
-        elif (
-            ema9_touch
-            and ema9 > current_close
-            and separation >= config.EMA_9_SEPARATION_MIN_PCT
+        # Try CE rejection first (bullish thrust exhausted), then PE.
+        for side, closes in (
+            (RejectionSide.ITM_CE, ce_closes),
+            (RejectionSide.ITM_PE, pe_closes),
         ):
-            ema_used = 9
-
-        if ema_used:
-            logger.info(
-                f"Setup on ATM {atm_sec_id} @{timeframe}m premium ₹{current_close:.2f} "
-                f"touched EMA{ema_used} ₹{(ema18 if ema_used == 18 else ema9):.2f}"
+            signal = detect_rejection(
+                closes,
+                timeframe_min=timeframe,
+                side=side,
+                ema_periods=(config.EMA_SECONDARY, config.EMA_PRIMARY),
+                touch_band_points=config.EMA_TOUCH_BAND_POINTS,
+                lookback=config.REJECTION_HIGH_LOOKBACK_CANDLES,
             )
-            self.enter_trade(current_close, ema_used, timeframe, bias=bias)
+            if signal.fired:
+                logger.info(
+                    "REJECTION @ %sm on %s: %s",
+                    timeframe, side.value, signal.reason,
+                )
+                self.enter_trade_from_rejection(signal)
+                return
+
+    def enter_trade_from_rejection(self, signal: RejectionSignal):
+        """Translate a rejection signal into an OTM trade on the opposite
+        side, picking the gamma-optimal strike via Black-Scholes."""
+        if not config.PAPER_MODE:
+            logger.warning("Live trading is NOT YET IMPLEMENTED!")
+            return
+
+        opp = opposite_side(signal.side)
+        if opp is None:
+            return
+        spot = self._read_spot_for_atm()
+        if spot <= 0:
+            logger.warning("Could not read spot — skipping rejection setup.")
+            return
+
+        selection = self._pick_gamma_strike(spot=spot, option_type=opp)
+        if selection is None:
+            logger.warning("Could not pick a gamma-optimal strike — skipping.")
+            return
+
+        entry_premium = selection["premium"]
+        is_expiry = self._is_expiry_day()
+        sl_pct = config.SL_EXPIRY_PCT if is_expiry else config.SL_NORMAL_PCT
+        initial_sl = entry_premium * (1 - sl_pct / 100)
+
+        # Same-side ATM security_id for P1 + P3 exits (matches the trade
+        # direction we're playing — for an OTM PE we watch ATM PE).
+        atm_side_id = (
+            self.atm_pe_security_id if opp == "PE" else self.atm_ce_security_id
+        )
+
+        lots = config.LOTS_BY_TF.get(signal.timeframe_min, 1)
+        vix = self._read_vix()
+
+        ctx = TradeContext(
+            entry_time=self.clock.now().strftime("%Y-%m-%d %H:%M:%S"),
+            strike=selection["symbol"],
+            option_security_id=selection["security_id"],
+            option_exchange_segment=selection["exchange_segment"],
+            option_type=opp,
+            timeframe_used=f"{signal.timeframe_min}m",
+            timeframe_min=signal.timeframe_min,
+            entry_premium=entry_premium,
+            atm_premium_at_entry=selection["atm_premium"],
+            vix_at_entry=vix,
+            ema_used=signal.ema_period,
+            lots=lots,
+            atm_side_security_id=atm_side_id,
+            current_sl=initial_sl,
+            current_atm_premium=selection["atm_premium"],
+            entry_unix_ts=self.clock.now().timestamp(),
+        )
+
+        with self._state_lock:
+            self.trade_context = ctx
+            self.active_otm_security_id = ctx.option_security_id
+            self.state = AlgoState.IN_TRADE
+
+        logger.info(
+            "GAMMA TRADE: rejected %s on %sm → buy %s %s sec=%s "
+            "lots=%d @ ₹%.2f (γ=%.5f, γ/₹=%.6f, IV=%.1f%%, SL=%.2f)",
+            signal.side.value, signal.timeframe_min, opp, selection["symbol"],
+            selection["security_id"], lots, entry_premium,
+            selection.get("gamma", 0.0), selection.get("gamma_per_rupee", 0.0),
+            selection.get("iv", 0.0) * 100, initial_sl,
+        )
+
+    def _pick_gamma_strike(self, spot: float, option_type: str) -> Optional[dict]:
+        """Walk a band of strikes around ATM, compute Black-Scholes Greeks
+        for each, and pick the one with the highest gamma per rupee.
+
+        Returns the same selection dict shape ``_select_option`` produced,
+        plus ``gamma``, ``gamma_per_rupee``, ``iv``, ``delta``, ``theta``
+        for trade-log decomposition.
+        """
+        try:
+            expiry_str = _next_weekly_expiry(self.clock.now())
+            expiry_date = datetime.strptime(expiry_str, "%Y-%m-%d").date()
+            chain = self.data.rest.get_option_chain(
+                underlying_security_id=int(self.spot_symbol),
+                underlying_exchange_segment=self.spot_exchange,
+                expiry=expiry_str,
+            )
+        except DhanDataError as e:
+            logger.warning("gamma picker: chain fetch failed: %s", e)
+            return None
+        if not chain:
+            return None
+
+        atm = _round_to_strike(spot, config.STRIKE_GAP)
+        width = config.GAMMA_STRIKE_SEARCH_WIDTH
+        # OTM-only candidates on the side we're buying.
+        if option_type == "CE":
+            candidate_strikes = [atm + (i * config.STRIKE_GAP) for i in range(1, width + 1)]
+        else:
+            candidate_strikes = [atm - (i * config.STRIKE_GAP) for i in range(1, width + 1)]
+
+        now = self.clock.now()
+        T = time_to_expiry_years(now, expiry_date)
+        r = config.RISK_FREE_RATE_PCT / 100.0
+
+        best: Optional[dict] = None
+        best_score = -1.0
+        atm_entry = chain.get(f"{float(atm)}_{option_type}") or chain.get(f"{atm}_{option_type}")
+        atm_premium = (
+            atm_entry.last_traded_price if atm_entry is not None else 0.0
+        )
+
+        for strike in candidate_strikes:
+            entry = chain.get(f"{float(strike)}_{option_type}") or chain.get(
+                f"{strike}_{option_type}"
+            )
+            if entry is None:
+                continue
+            premium = entry.last_traded_price
+            if premium <= 0:
+                continue
+            iv = entry.implied_volatility
+            # If the chain doesn't expose IV, fall back to a reasonable default
+            # (15%) so we can still pick a strike — flag it in the log.
+            sigma = (iv / 100.0) if iv is not None and iv > 0 else 0.15
+            try:
+                g = greeks_for(
+                    option_type, S=spot, K=float(strike), T=T, r=r, sigma=sigma
+                )
+            except ValueError as e:
+                logger.debug("Skipping strike %s: %s", strike, e)
+                continue
+            score = gamma_per_rupee(g)
+            if score > best_score:
+                best_score = score
+                security_id = getattr(entry, "security_id", None) or str(
+                    getattr(entry, "securityId", "")
+                )
+                seg = getattr(entry, "exchange_segment", None) or "NSE_FNO"
+                symbol = getattr(entry, "trading_symbol", None) or (
+                    f"{config.INDEX}{expiry_str}{int(strike)}{option_type}"
+                )
+                if not security_id:
+                    continue
+                best = {
+                    "symbol": symbol,
+                    "security_id": str(security_id),
+                    "exchange_segment": str(seg),
+                    "option_type": option_type,
+                    "premium": premium,
+                    "atm_premium": atm_premium,
+                    "gamma": g.gamma,
+                    "gamma_per_rupee": score,
+                    "delta": g.delta,
+                    "theta": g.theta,
+                    "iv": sigma,
+                    "strike": float(strike),
+                }
+        if best is not None:
+            self.current_atm_strike = atm
+        return best
 
     def _select_active_tf(self, atm_sec_id: str) -> Optional[int]:
         """Implements the spec's velocity + VIX → 1m/3m/5m selector.

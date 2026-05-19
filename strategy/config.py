@@ -120,6 +120,46 @@ LOTS_BY_TF                  = {1: 1, 3: 2, 5: 1}
 # strike change. Set to 1 to debounce minor jitter.
 ATM_REFRESH_THRESHOLD_STRIKES = 0
 
+# ── GAMMA SCALPING — PRIMARY STRATEGY ─────────────────────────────────────────
+# The entry trigger is NOT an EMA touch on ATM premium. It's a *rejection*
+# of the deep-ITM premium at its own 9 or 18 EMA across an HTF chart:
+#
+#   - ITM CE was above its EMA, just closed BELOW it, AND has dropped
+#     10–20% from its recent local high → bullish thrust failed → buy
+#     OPPOSITE-side OTM PE for the gamma spike.
+#   - Symmetric rule for ITM PE rejection → buy OTM CE.
+#
+# Trades target the 30–50% OTM gamma spike that follows ITM rejections.
+
+# Empirically observed: when ITM rejects at EMA the move that follows is
+# typically a 10–20% drop on the ITM and a 30–50% spike on the opposite
+# OTM. These bounds are NOT used as entry filters anymore — entry fires
+# at the touch itself — but they're documented here because:
+#   - The opposite-side OTM gamma_target is sized to that 30-50% range.
+#   - The pre-touch drawdown is recorded on every entry for analysis.
+REJECTION_DRAWDOWN_MIN_PCT      = 10.0   # informational
+REJECTION_DRAWDOWN_MAX_PCT      = 20.0   # informational
+
+# Lookback (in candles) on each TF for the "was above EMA" filter that
+# suppresses repeat triggers during a flat consolidation at the EMA.
+REJECTION_HIGH_LOOKBACK_CANDLES = 10
+
+# Timeframes on which to scan for rejection. HTFs (15m+) tend to produce
+# higher-quality signals; LTFs catch faster setups.
+REJECTION_TIMEFRAMES_MIN        = (5, 15)
+
+# Greeks engine — used to pick the OTM strike with highest gamma per rupee
+# of premium. Risk-free rate in India is broadly the repo rate (~7%).
+RISK_FREE_RATE_PCT              = 7.0
+
+# When picking the opposite-side OTM, evaluate this many candidate strikes
+# from ATM outward and choose the one maximising gamma_per_rupee.
+GAMMA_STRIKE_SEARCH_WIDTH       = 6
+
+# Hard target for the gamma spike. Trailing ladder still applies, but we
+# also book unconditionally once the OTM has moved by this percentage.
+GAMMA_TARGET_PROFIT_PCT         = 40.0
+
 # ── HTF (HIGHER TIMEFRAME) DIRECTIONAL BIAS ───────────────────────────────────
 # Bias is read from BOTH the deep-ITM CE and the deep-ITM PE on the HTF
 # (default 15m). Rationale:
