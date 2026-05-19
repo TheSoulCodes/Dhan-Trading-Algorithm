@@ -16,10 +16,13 @@ def make_context(entry_premium: float = 100.0, current_sl: float = 87.5) -> Trad
         option_exchange_segment="NSE_FNO",
         option_type="CE",
         timeframe_used="5m",
+        timeframe_min=5,
         entry_premium=entry_premium,
         atm_premium_at_entry=120.0,
         vix_at_entry=15.0,
         ema_used=18,
+        lots=1,
+        atm_side_security_id="888888",
         current_sl=current_sl,
     )
 

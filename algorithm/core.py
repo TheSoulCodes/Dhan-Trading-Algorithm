@@ -9,6 +9,7 @@ from dhan_data.exceptions import DhanDataError
 from dhan_data.models import TickData
 
 import algorithm.indicators as indicators
+from algorithm.bias import Bias, BiasReading, compute_htf_bias
 from algorithm.clock import Clock, RealClock
 from algorithm.data_manager import Candle, DataManager
 from algorithm.execution import PaperTrader
@@ -59,7 +60,28 @@ class NiftyScalper:
         self.current_atm_strike = 0
         self.active_otm_security_id = ""
 
-        self.cooldown_counter = 0
+        # ATM CE / PE — the side matching bias is the chart on which the
+        # entry EMAs and choppy filter run. We re-resolve these when the
+        # ATM strike drifts.
+        self.atm_ce_security_id: str = ""
+        self.atm_pe_security_id: str = ""
+        self.atm_ce_exchange_segment: str = "NSE_FNO"
+        self.atm_pe_exchange_segment: str = "NSE_FNO"
+
+        # HTF bias state — populated on startup once the deep-ITM strikes are
+        # resolved from the live option chain. Cached so we don't refetch
+        # every candle close.
+        self.htf_bias: BiasReading = BiasReading(
+            Bias.UNKNOWN, None, None, None, None, "not yet initialised"
+        )
+        self.itm_ce_security_id: str = ""
+        self.itm_pe_security_id: str = ""
+        self.itm_ce_exchange_segment: str = "NSE_FNO"
+        self.itm_pe_exchange_segment: str = "NSE_FNO"
+
+        # Wall-clock cooldown — cleaner than candle-count when scanning on
+        # multiple LTFs simultaneously.
+        self.cooldown_until: Optional[datetime] = None
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -76,11 +98,51 @@ class NiftyScalper:
 
         self.is_running = True
 
-        self.active_subscriptions = {
-            self.spot_exchange: [self.spot_symbol, config.VIX_SECURITY_ID]
-        }
+        # Resolve the deep-ITM strikes that drive HTF bias and the current
+        # ATM CE/PE strikes that drive the entry scan.
+        self._resolve_itm_bias_strikes()
+        self._resolve_atm_strikes(initial=True)
 
-        self.data_manager.fetch_historical_data(self.spot_symbol, self.spot_exchange)
+        self.active_subscriptions = {
+            self.spot_exchange: [self.spot_symbol, config.VIX_SECURITY_ID],
+        }
+        fno: List[str] = []
+        if self.itm_ce_security_id and self.itm_pe_security_id:
+            fno.extend([self.itm_ce_security_id, self.itm_pe_security_id])
+        if self.atm_ce_security_id and self.atm_pe_security_id:
+            fno.extend([self.atm_ce_security_id, self.atm_pe_security_id])
+        if fno:
+            self.active_subscriptions.setdefault(self.atm_ce_exchange_segment, []).extend(fno)
+
+        lookback = config.HISTORY_LOOKBACK_DAYS
+        # Spot index — pull as much intraday history as Dhan will return so
+        # 18 EMA on any TF is meaningful from the first session candle.
+        self.data_manager.fetch_historical_data(
+            self.spot_symbol, self.spot_exchange,
+            days=lookback, instrument_type="INDEX",
+        )
+        # Deep-ITM CE + PE for HTF bias. These are OPTIDX, not INDEX —
+        # explicit type avoids the segment-string heuristic.
+        if self.itm_ce_security_id:
+            self.data_manager.fetch_historical_data(
+                self.itm_ce_security_id, self.itm_ce_exchange_segment,
+                days=lookback, instrument_type="OPTIDX",
+            )
+        if self.itm_pe_security_id:
+            self.data_manager.fetch_historical_data(
+                self.itm_pe_security_id, self.itm_pe_exchange_segment,
+                days=lookback, instrument_type="OPTIDX",
+            )
+        # ATM CE + PE — entry-scan EMAs run on these. Seed history so the
+        # 18-EMA on premium is usable from the very first session candle.
+        for sec_id, seg in (
+            (self.atm_ce_security_id, self.atm_ce_exchange_segment),
+            (self.atm_pe_security_id, self.atm_pe_exchange_segment),
+        ):
+            if sec_id:
+                self.data_manager.fetch_historical_data(
+                    sec_id, seg, days=lookback, instrument_type="OPTIDX",
+                )
 
         try:
             self.data.feed.connect(
@@ -129,18 +191,25 @@ class NiftyScalper:
     # ------------------------------------------------------------------ tick path
 
     def on_tick(self, tick: TickData):
-        """Live ticks are routed to the data manager; option ticks also drive
-        the trailing-SL ladder when we are in a trade."""
+        """Live ticks are routed to the data manager; ticks on the trade's
+        option drive the trailing-SL ladder and the Priority-3 Premium
+        Delta exit. Ticks on the same-side ATM update ``current_atm_premium``
+        so the delta exit can be computed."""
         self.data_manager.process_tick(tick)
 
-        with self._state_lock:
-            in_trade = self.state == AlgoState.IN_TRADE and self.trade_context is not None
-            if not in_trade:
-                return
-            ctx = self.trade_context
-            if tick.security_id != ctx.option_security_id:
-                return
+        ctx = self.trade_context
+        if ctx is None or self.state != AlgoState.IN_TRADE:
+            return
 
+        # Keep the ATM-side premium current — used by Premium Delta exit.
+        if tick.security_id == ctx.atm_side_security_id:
+            ctx.current_atm_premium = float(tick.last_traded_price)
+
+        if tick.security_id != ctx.option_security_id:
+            return
+
+        # --- Priority 4 (trailing SL) check, inside lock. ---
+        with self._state_lock:
             hit_sl = self.execution.process_trailing_sl(
                 ctx, tick.last_traded_price, self._is_expiry_day()
             )
@@ -148,15 +217,36 @@ class NiftyScalper:
         if hit_sl:
             logger.info("Trailing SL HIT!")
             self.exit_trade(tick.last_traded_price, "sl_hit")
+            return
+
+        # --- Priority 3 (Premium Delta) check on every option tick. ---
+        if ctx.current_atm_premium > 0:
+            ratio = ctx.delta_exit_ratio(tick.last_traded_price, ctx.current_atm_premium)
+            if ratio is not None and ratio >= config.DELTA_EXIT_RATIO:
+                logger.info(
+                    "Premium Delta exit: OTM_gain/ATM_drop=%.2f ≥ %.2f",
+                    ratio, config.DELTA_EXIT_RATIO,
+                )
+                self.exit_trade(tick.last_traded_price, "delta_exit")
 
     # ------------------------------------------------------------------ candle path
 
     def on_candle_closed(self, instrument: str, timeframe: int, candle: Candle):
-        """Strategy logic — only runs for the primary timeframe on the spot
-        instrument (or, while in a trade, the active option)."""
-        if timeframe != config.PRIMARY_TIMEFRAME_MIN:
+        """Routes candle closes to:
+           - HTF bias refresh (15m on either deep-ITM leg)
+           - Priority-1 exit check (active ATM-side on the trade's TF)
+           - Entry scan on the dynamically-selected LTF
+        """
+        htf_tf = _parse_minutes(config.HTF_BIAS_TF)
+        # 1) HTF bias refresh on 15m of either deep-ITM leg.
+        if (
+            timeframe == htf_tf
+            and instrument in (self.itm_ce_security_id, self.itm_pe_security_id)
+        ):
+            self._refresh_htf_bias()
             return
-        if instrument != self.spot_symbol and instrument != self.active_otm_security_id:
+
+        if timeframe not in config.ENTRY_TIMEFRAMES_MIN:
             return
 
         with self._state_lock:
@@ -166,16 +256,44 @@ class NiftyScalper:
             return
 
         if state == AlgoState.COOLDOWN:
-            with self._state_lock:
-                self.cooldown_counter -= 1
-                if self.cooldown_counter <= 0:
+            if self.cooldown_until is not None and self.clock.now() >= self.cooldown_until:
+                with self._state_lock:
                     self.state = AlgoState.SCANNING
-                    logger.info("Cooldown finished. Resuming SCANNING.")
+                    self.cooldown_until = None
+                logger.info("Cooldown finished. Resuming SCANNING.")
             return
 
-        closes = self.data_manager.get_closed_closes(self.spot_symbol, timeframe, 50)
+        # 2) In-trade exits driven by candle closes (P1, P2 hard time, P5 max-hold).
+        if state == AlgoState.IN_TRADE:
+            ctx = self.trade_context
+            if ctx is None:
+                return
+            # P2 — hard time exit
+            if self.clock.now().time() >= self._hard_exit_time():
+                self.exit_trade(candle.close or ctx.entry_premium, "time_exit")
+                return
+            # P5 — max hold on the trade's own TF
+            if timeframe == ctx.timeframe_min and ctx.entry_unix_ts is not None:
+                max_hold = config.MAX_HOLD_MINUTES_BY_TF.get(ctx.timeframe_min, 60)
+                if self.clock.now().timestamp() - ctx.entry_unix_ts >= max_hold * 60:
+                    self.exit_trade(candle.close or ctx.entry_premium, "max_hold")
+                    return
+            # P1 — ATM closes against trade direction (use this TF's close on
+            # the matching ATM side). Bullish trade exits if ATM CE made a
+            # lower close than the prior bar; bearish if ATM PE did.
+            if timeframe == ctx.timeframe_min and instrument == ctx.atm_side_security_id:
+                self._check_p1_atm_against(ctx, candle, timeframe)
+            return
+
+        # 3) Scanning. Refresh ATM strikes if spot has drifted, then attempt
+        #    entry on this TF's close — but only if the dynamic-TF selector
+        #    picks this very TF for the current cycle.
+        self._resolve_atm_strikes()
 
         if state == AlgoState.WARMUP:
+            # Use any premium series we've populated to gauge warmup readiness.
+            ref = self.atm_ce_security_id or self.spot_symbol
+            closes = self.data_manager.get_closed_closes(ref, timeframe, 50)
             if len(closes) >= config.EMA_WARMUP_CANDLES + config.EMA_PRIMARY:
                 with self._state_lock:
                     self.state = AlgoState.SCANNING
@@ -183,57 +301,156 @@ class NiftyScalper:
             return
 
         if state == AlgoState.SCANNING:
-            self._scan_for_entry(candle, timeframe, closes)
-        elif state == AlgoState.IN_TRADE:
-            if self.clock.now().time() >= self._hard_exit_time():
-                self.exit_trade(candle.close, "time_exit")
+            self._scan_for_entry(timeframe)
 
-    def _scan_for_entry(self, candle: Candle, timeframe: int, closes: List[float]):
-        highs = self.data_manager.get_closed_highs(
-            self.spot_symbol, timeframe, config.CHOPPY_LOOKBACK_CANDLES
-        )
-        lows = self.data_manager.get_closed_lows(
-            self.spot_symbol, timeframe, config.CHOPPY_LOOKBACK_CANDLES
-        )
-        if indicators.check_choppy_market(highs, lows, closes, config.CHOPPY_RANGE_MIN_PCT):
-            logger.debug("Market is choppy. Skipping entry scan.")
+    def _scan_for_entry(self, timeframe: int):
+        """Runs the EMA-touch + choppy filter on the ATM premium chart of
+        the side dictated by HTF bias, on the timeframe the dynamic-TF
+        selector picks for the current cycle.
+        """
+        # HTF bias gates entries entirely. No bias → no scan.
+        bias = self.htf_bias.bias
+        if bias not in (Bias.BULLISH, Bias.BEARISH):
             return
 
+        # Which ATM side's premium do we watch?
+        if bias == Bias.BULLISH:
+            atm_sec_id = self.atm_ce_security_id
+        else:
+            atm_sec_id = self.atm_pe_security_id
+        if not atm_sec_id:
+            return  # ATM not resolved yet
+
+        # Dynamic timeframe selection — only this TF is the "active" cycle.
+        active_tf = self._select_active_tf(atm_sec_id)
+        if active_tf != timeframe:
+            return
+
+        # Pull the premium history for the chosen TF.
+        closes = self.data_manager.get_closed_closes(atm_sec_id, timeframe, 50)
+        if len(closes) < config.EMA_WARMUP_CANDLES + config.EMA_PRIMARY:
+            return
+
+        # Choppy filter — on premium, not spot.
+        highs = self.data_manager.get_closed_highs(
+            atm_sec_id, timeframe, config.CHOPPY_LOOKBACK_CANDLES
+        )
+        lows = self.data_manager.get_closed_lows(
+            atm_sec_id, timeframe, config.CHOPPY_LOOKBACK_CANDLES
+        )
+        if indicators.check_choppy_market(highs, lows, closes, config.CHOPPY_RANGE_MIN_PCT):
+            logger.debug("Premium range is flat. Skipping entry scan.")
+            return
+
+        # EMAs on the ATM premium.
         ema18 = indicators.calculate_ema(closes, config.EMA_PRIMARY)
         ema9 = indicators.calculate_ema(closes, config.EMA_SECONDARY)
         if ema18 is None or ema9 is None:
             return
 
-        current_close = candle.close
-        if current_close is None:
-            return
-
+        current_close = closes[-1]  # most recent closed PREMIUM
         ema18_touch = abs(current_close - ema18) <= config.EMA_TOUCH_BAND_POINTS
         ema9_touch = abs(current_close - ema9) <= config.EMA_TOUCH_BAND_POINTS
 
         recent_lows = self.data_manager.get_closed_lows(
-            self.spot_symbol, timeframe, config.EMA_9_SEPARATION_LOOKBACK
+            atm_sec_id, timeframe, config.EMA_9_SEPARATION_LOOKBACK
         )
         separation = indicators.calculate_9_ema_separation(ema9, recent_lows)
 
+        # Spec rule: EMA value must be greater than the option premium at
+        # the trigger candle (premium has compressed below the EMA).
         ema_used = 0
         if ema18_touch and ema18 > current_close:
             ema_used = 18
-        elif ema9_touch and ema9 > current_close and separation >= config.EMA_9_SEPARATION_MIN_PCT:
+        elif (
+            ema9_touch
+            and ema9 > current_close
+            and separation >= config.EMA_9_SEPARATION_MIN_PCT
+        ):
             ema_used = 9
 
         if ema_used:
-            logger.info(f"Setup found! Touched EMA {ema_used}.")
-            self.enter_trade(current_close, ema_used, timeframe)
+            logger.info(
+                f"Setup on ATM {atm_sec_id} @{timeframe}m premium ₹{current_close:.2f} "
+                f"touched EMA{ema_used} ₹{(ema18 if ema_used == 18 else ema9):.2f}"
+            )
+            self.enter_trade(current_close, ema_used, timeframe, bias=bias)
+
+    def _select_active_tf(self, atm_sec_id: str) -> Optional[int]:
+        """Implements the spec's velocity + VIX → 1m/3m/5m selector.
+
+        Velocity is the % change of ATM premium across the last
+        ``VELOCITY_LOOKBACK_CANDLES`` closed candles on each candidate TF.
+        Whichever TF currently matches the rule is the active TF; if none
+        match, the algo sits out the cycle.
+        """
+        # We compute velocity on each candidate TF and pick the band that
+        # matches; VIX bumps faster / slower.
+        vix_change = self._vix_change_pct()
+
+        # Velocity is reported as the largest absolute % move across the
+        # candidates, mapped to the spec's bands.
+        def band_for_tf(tf: int) -> str:
+            closes = self.data_manager.get_closed_closes(
+                atm_sec_id, tf, config.VELOCITY_LOOKBACK_CANDLES + 1
+            )
+            if len(closes) <= config.VELOCITY_LOOKBACK_CANDLES:
+                return "unknown"
+            v = indicators.calculate_velocity_pct(closes, config.VELOCITY_LOOKBACK_CANDLES)
+            if v >= config.VELOCITY_FAST_PCT:
+                return "fast"
+            if v >= config.VELOCITY_MODERATE_PCT:
+                return "moderate"
+            return "slow"
+
+        # Map current candidate TF (the one whose candle just closed) to
+        # its band, then translate band + VIX into the active-TF integer.
+        # We evaluate the *3m* band as the anchor because the spec's
+        # velocity rule is defined on the active TF — we trust 3m as the
+        # neutral reference, then VIX bumps faster/slower.
+        anchor_band = band_for_tf(3)
+        base_tf_str = (
+            config.TF_FAST if anchor_band == "fast"
+            else config.TF_MODERATE if anchor_band == "moderate"
+            else config.TF_SLOW
+        )
+        chosen_label = indicators.determine_timeframe(
+            velocity_pct=_pct_for_band(anchor_band),
+            vix_change_pct=vix_change,
+            config=config,
+        )
+        # If anchor not ready (insufficient history), fall back to TF_SLOW
+        # which is the "safe / conservative" default per the spec.
+        if anchor_band == "unknown":
+            chosen_label = config.TF_SLOW
+            # Use base_tf_str to silence linters in environments that flag
+            # the local as unused; it's purely diagnostic.
+            del base_tf_str
+        return _parse_minutes(chosen_label)
 
     # ------------------------------------------------------------------ trade ops
 
-    def enter_trade(self, spot_close: float, ema_used: int, timeframe: int):
+    def enter_trade(
+        self,
+        atm_premium_close: float,
+        ema_used: int,
+        timeframe: int,
+        bias: Optional[Bias] = None,
+    ):
         if not config.PAPER_MODE:
             logger.warning("Live trading is NOT YET IMPLEMENTED!")
             return
 
-        selection = self._select_option(spot_close)
+        # HTF bias gate — entry direction must match the deep-ITM read.
+        bias = bias or self.htf_bias.bias
+        if bias not in (Bias.BULLISH, Bias.BEARISH):
+            logger.info(f"HTF bias is {bias.value} ({self.htf_bias.reason}); skipping setup.")
+            return
+
+        # Use the current spot to size the OTM strike; the trigger-candle
+        # premium close we receive is just for the SL calc / logging.
+        spot = self._read_spot_for_atm()
+        selection = self._select_option(spot, bias=bias)
         if selection is None:
             logger.warning("Could not resolve option for entry — skipping setup.")
             return
@@ -244,6 +461,14 @@ class NiftyScalper:
         sl_pct = config.SL_EXPIRY_PCT if is_expiry else config.SL_NORMAL_PCT
         initial_sl = entry_premium * (1 - sl_pct / 100)
 
+        # Same-side ATM security_id — used for P1 (ATM closes against) and
+        # P3 (Premium Delta) exit checks.
+        atm_side_id = (
+            self.atm_ce_security_id if bias == Bias.BULLISH else self.atm_pe_security_id
+        )
+
+        lots = config.LOTS_BY_TF.get(timeframe, 1)
+
         ctx = TradeContext(
             entry_time=self.clock.now().strftime("%Y-%m-%d %H:%M:%S"),
             strike=selection["symbol"],
@@ -251,11 +476,16 @@ class NiftyScalper:
             option_exchange_segment=selection["exchange_segment"],
             option_type=selection["option_type"],
             timeframe_used=f"{timeframe}m",
+            timeframe_min=timeframe,
             entry_premium=entry_premium,
             atm_premium_at_entry=selection["atm_premium"],
             vix_at_entry=vix,
             ema_used=ema_used,
+            lots=lots,
+            atm_side_security_id=atm_side_id,
             current_sl=initial_sl,
+            current_atm_premium=selection["atm_premium"],
+            entry_unix_ts=self.clock.now().timestamp(),
         )
 
         with self._state_lock:
@@ -265,7 +495,8 @@ class NiftyScalper:
 
         logger.info(
             f"ENTERED TRADE: {ctx.strike} ({ctx.option_security_id}) "
-            f"at ₹{entry_premium:.2f} (SL: {initial_sl:.2f})"
+            f"x{ctx.lots} lots at ₹{entry_premium:.2f} (SL: {initial_sl:.2f}, "
+            f"TF: {timeframe}m, bias: {bias.value})"
         )
 
     def exit_trade(self, exit_premium: float, reason: str):
@@ -281,19 +512,215 @@ class NiftyScalper:
 
         deployed_cap = self._deployed_capital()
         loss_limit = deployed_cap * (config.DAILY_LOSS_LIMIT_PCT / 100.0)
+        cool_minutes = (
+            config.COOLDOWN_MINUTES_AFTER_DELTA
+            if reason == "delta_exit"
+            else config.COOLDOWN_MINUTES
+        )
         with self._state_lock:
             if self.execution.daily_realised_pnl <= -abs(loss_limit):
                 logger.error("DAILY LOSS LIMIT REACHED. HALTING ALGO.")
                 self.state = AlgoState.HALTED
             else:
                 self.state = AlgoState.COOLDOWN
-                self.cooldown_counter = config.COOLDOWN_CANDLES
+                self.cooldown_until = self.clock.now() + timedelta(minutes=cool_minutes)
+
+    # ------------------------------------------------------------------ HTF bias
+
+    def _resolve_itm_bias_strikes(self) -> None:
+        """Pick the deep-ITM CE and PE that drive HTF bias, by snapshotting
+        the option chain once at startup. ATM-Ndepth → ITM CE, ATM+Ndepth → ITM PE."""
+        try:
+            now = self.clock.now()
+            expiry = _next_weekly_expiry(now)
+            chain = self.data.rest.get_option_chain(
+                underlying_security_id=int(self.spot_symbol),
+                underlying_exchange_segment=self.spot_exchange,
+                expiry=expiry,
+            )
+        except DhanDataError as e:
+            logger.warning(f"Could not snapshot option chain for ITM bias strikes: {e}")
+            return
+        if not chain:
+            logger.warning("Empty option chain — ITM bias strikes not resolved.")
+            return
+
+        spot_quote = self._read_spot_for_atm()
+        atm = _round_to_strike(spot_quote, config.STRIKE_GAP)
+        depth = config.HTF_BIAS_ITM_DEPTH
+
+        ce_strike = atm - depth * config.STRIKE_GAP
+        pe_strike = atm + depth * config.STRIKE_GAP
+
+        ce_entry = chain.get(f"{float(ce_strike)}_CE") or chain.get(f"{ce_strike}_CE")
+        pe_entry = chain.get(f"{float(pe_strike)}_PE") or chain.get(f"{pe_strike}_PE")
+        if ce_entry is None or pe_entry is None:
+            logger.warning(
+                f"Could not find deep-ITM strikes (CE {ce_strike}, PE {pe_strike}) in chain."
+            )
+            return
+
+        self.itm_ce_security_id = str(
+            getattr(ce_entry, "security_id", None) or getattr(ce_entry, "securityId", "")
+        )
+        self.itm_pe_security_id = str(
+            getattr(pe_entry, "security_id", None) or getattr(pe_entry, "securityId", "")
+        )
+        self.itm_ce_exchange_segment = (
+            getattr(ce_entry, "exchange_segment", None) or "NSE_FNO"
+        )
+        self.itm_pe_exchange_segment = (
+            getattr(pe_entry, "exchange_segment", None) or "NSE_FNO"
+        )
+        logger.info(
+            "HTF bias strikes resolved: ITM CE %s (sec_id=%s), ITM PE %s (sec_id=%s)",
+            ce_strike, self.itm_ce_security_id, pe_strike, self.itm_pe_security_id,
+        )
+
+    def _check_p1_atm_against(self, ctx: TradeContext, candle: Candle, timeframe: int) -> None:
+        """Priority-1 exit: if the ATM premium on the trade's own side closes
+        DOWN (i.e. money is moving against our directional thesis), exit
+        immediately overriding the SL ladder.
+
+        "Against" semantics:
+          - Bullish CE trade: we expect ATM CE premium to rise. If the latest
+            ATM CE closed candle's close is *below the previous candle's
+            close*, that's a closed bar moving against the trade.
+          - Bearish PE trade: same logic with PE premium.
+        """
+        if candle.close is None:
+            return
+        prior_close = ctx.last_atm_close
+        ctx.last_atm_close = candle.close  # update for next bar's comparison
+        if prior_close is None:
+            return
+        if candle.close < prior_close:
+            logger.info(
+                "P1: ATM (%s) closed against trade direction (%.2f < %.2f). Exit.",
+                ctx.atm_side_security_id, candle.close, prior_close,
+            )
+            self.exit_trade(candle.close, "accept_loss")
+
+    def _resolve_atm_strikes(self, initial: bool = False) -> None:
+        """Resolve / refresh the ATM CE + PE that the entry scan watches.
+
+        Called once at startup (``initial=True``) and again whenever the
+        ATM strike has drifted past ``ATM_REFRESH_THRESHOLD_STRIKES`` from
+        the currently-tracked one. When it drifts during a session, we
+        unsubscribe the old strikes from the live feed and subscribe the
+        new ones so the EMAs build forward on the correct premium series.
+        """
+        try:
+            spot = self._read_spot_for_atm()
+        except Exception as e:
+            logger.warning(f"Could not read spot for ATM resolution: {e}")
+            return
+        if spot <= 0:
+            return
+        new_atm = _round_to_strike(spot, config.STRIKE_GAP)
+        threshold = config.ATM_REFRESH_THRESHOLD_STRIKES * config.STRIKE_GAP
+        if (
+            not initial
+            and self.current_atm_strike
+            and abs(new_atm - self.current_atm_strike) <= threshold
+        ):
+            return  # within the no-refresh band
+
+        try:
+            expiry = _next_weekly_expiry(self.clock.now())
+            chain = self.data.rest.get_option_chain(
+                underlying_security_id=int(self.spot_symbol),
+                underlying_exchange_segment=self.spot_exchange,
+                expiry=expiry,
+            )
+        except DhanDataError as e:
+            logger.warning(f"ATM resolution: chain fetch failed: {e}")
+            return
+        if not chain:
+            return
+
+        ce_entry = chain.get(f"{float(new_atm)}_CE") or chain.get(f"{new_atm}_CE")
+        pe_entry = chain.get(f"{float(new_atm)}_PE") or chain.get(f"{new_atm}_PE")
+        if ce_entry is None or pe_entry is None:
+            logger.warning(f"ATM resolution: strike {new_atm} CE/PE missing from chain.")
+            return
+
+        new_ce = str(getattr(ce_entry, "security_id", None) or getattr(ce_entry, "securityId", ""))
+        new_pe = str(getattr(pe_entry, "security_id", None) or getattr(pe_entry, "securityId", ""))
+        new_ce_seg = getattr(ce_entry, "exchange_segment", None) or "NSE_FNO"
+        new_pe_seg = getattr(pe_entry, "exchange_segment", None) or "NSE_FNO"
+        if not new_ce or not new_pe:
+            logger.warning("ATM resolution: option chain entries missing security_id.")
+            return
+
+        if not initial and (new_ce != self.atm_ce_security_id or new_pe != self.atm_pe_security_id):
+            # Hot-swap: subscribe the new strikes, then unsubscribe the old.
+            try:
+                self.data.feed.subscribe(new_ce_seg, new_ce)
+                self.data.feed.subscribe(new_pe_seg, new_pe)
+                if self.atm_ce_security_id:
+                    self.data.feed.unsubscribe(self.atm_ce_security_id)
+                if self.atm_pe_security_id:
+                    self.data.feed.unsubscribe(self.atm_pe_security_id)
+            except Exception as e:
+                logger.warning(f"ATM hot-swap: feed update failed: {e}")
+            # Seed history for the new strikes so EMAs are usable right away.
+            try:
+                self.data_manager.fetch_historical_data(
+                    new_ce, new_ce_seg, days=config.HISTORY_LOOKBACK_DAYS,
+                    instrument_type="OPTIDX",
+                )
+                self.data_manager.fetch_historical_data(
+                    new_pe, new_pe_seg, days=config.HISTORY_LOOKBACK_DAYS,
+                    instrument_type="OPTIDX",
+                )
+            except Exception as e:
+                logger.warning(f"ATM hot-swap: history seeding failed: {e}")
+
+        self.current_atm_strike = new_atm
+        self.atm_ce_security_id = new_ce
+        self.atm_pe_security_id = new_pe
+        self.atm_ce_exchange_segment = new_ce_seg
+        self.atm_pe_exchange_segment = new_pe_seg
+        logger.info(
+            "ATM resolved: %s — CE=%s seg=%s, PE=%s seg=%s (initial=%s)",
+            new_atm, new_ce, new_ce_seg, new_pe, new_pe_seg, initial,
+        )
+
+    def _refresh_htf_bias(self) -> None:
+        if not (self.itm_ce_security_id and self.itm_pe_security_id):
+            return
+        htf_tf = _parse_minutes(config.HTF_BIAS_TF)
+        reading = compute_htf_bias(
+            self.data_manager,
+            self.itm_ce_security_id,
+            self.itm_pe_security_id,
+            htf_minutes=htf_tf,
+            ema_period=config.HTF_BIAS_EMA_PERIOD,
+            min_candles=config.HTF_BIAS_MIN_CANDLES,
+        )
+        if reading.bias != self.htf_bias.bias:
+            logger.info(
+                "HTF bias: %s → %s (%s)",
+                self.htf_bias.bias.value, reading.bias.value, reading.reason,
+            )
+        self.htf_bias = reading
+
+    def _read_spot_for_atm(self) -> float:
+        """Best-effort current spot. Falls back to the last cached close."""
+        try:
+            quote = self.data.rest.get_market_quote(self.spot_exchange, self.spot_symbol)
+            return float(quote.last_traded_price)
+        except DhanDataError:
+            closes = self.data_manager.get_closed_closes(self.spot_symbol, 1, 1)
+            return closes[-1] if closes else 0.0
 
     # ------------------------------------------------------------------ option chain
 
-    def _select_option(self, spot_close: float) -> Optional[dict]:
-        """Pick an OTM call based on VIX-aware strike depth and resolve its
-        security_id via the option chain. Returns None if anything is missing."""
+    def _select_option(self, spot_close: float, bias: Bias = Bias.BULLISH) -> Optional[dict]:
+        """Pick an OTM option on the side dictated by ``bias`` (CE for bullish,
+        PE for bearish), at VIX-aware OTM depth. Returns None if anything is
+        missing."""
         try:
             expiry = _next_weekly_expiry(self.clock.now())
             chain = self.data.rest.get_option_chain(
@@ -314,31 +741,39 @@ class NiftyScalper:
         )
 
         atm_strike = _round_to_strike(spot_close, config.STRIKE_GAP)
-        target_strike = atm_strike + otm_depth * config.STRIKE_GAP
+        # Bullish → buy CE above ATM, bearish → buy PE below ATM.
+        if bias == Bias.BEARISH:
+            target_strike = atm_strike - otm_depth * config.STRIKE_GAP
+            opt_type = "PE"
+        else:
+            target_strike = atm_strike + otm_depth * config.STRIKE_GAP
+            opt_type = "CE"
 
-        ce_entry = chain.get(f"{float(target_strike)}_CE") or chain.get(
-            f"{target_strike}_CE"
+        otm_entry = chain.get(f"{float(target_strike)}_{opt_type}") or chain.get(
+            f"{target_strike}_{opt_type}"
         )
-        atm_ce = chain.get(f"{float(atm_strike)}_CE") or chain.get(f"{atm_strike}_CE")
-        if ce_entry is None or atm_ce is None:
+        atm_same_side = chain.get(f"{float(atm_strike)}_{opt_type}") or chain.get(
+            f"{atm_strike}_{opt_type}"
+        )
+        if otm_entry is None or atm_same_side is None:
             logger.warning(
-                f"Strike {target_strike} CE not found in chain (got {len(chain)} entries)."
+                f"Strike {target_strike} {opt_type} not found in chain "
+                f"(got {len(chain)} entries)."
             )
             return None
 
-        premium = ce_entry.last_traded_price
-        if premium < config.MIN_OTM_PREMIUM_RUPEES:
-            logger.info(
-                f"OTM premium ₹{premium:.2f} below MIN_OTM_PREMIUM_RUPEES; skipping."
-            )
-            return None
+        premium = otm_entry.last_traded_price
+        # NOTE: MIN_OTM_PREMIUM_RUPEES is intentionally not enforced.
+        # The floor was excluding valid deep-OTM setups, especially on
+        # expiry afternoons. Spread / liquidity should be checked instead;
+        # we'll add a real spread check once depth data is on the path.
 
-        security_id = getattr(ce_entry, "security_id", None) or str(
-            getattr(ce_entry, "securityId", "")
+        security_id = getattr(otm_entry, "security_id", None) or str(
+            getattr(otm_entry, "securityId", "")
         )
-        exchange_segment = getattr(ce_entry, "exchange_segment", None) or "NSE_FNO"
-        symbol = getattr(ce_entry, "trading_symbol", None) or (
-            f"{config.INDEX}{expiry}{target_strike}CE"
+        exchange_segment = getattr(otm_entry, "exchange_segment", None) or "NSE_FNO"
+        symbol = getattr(otm_entry, "trading_symbol", None) or (
+            f"{config.INDEX}{expiry}{int(target_strike)}{opt_type}"
         )
         if not security_id:
             logger.warning("Option chain entry missing security_id; cannot subscribe.")
@@ -349,9 +784,9 @@ class NiftyScalper:
             "symbol": symbol,
             "security_id": str(security_id),
             "exchange_segment": str(exchange_segment),
-            "option_type": "CE",
+            "option_type": opt_type,
             "premium": premium,
-            "atm_premium": atm_ce.last_traded_price,
+            "atm_premium": atm_same_side.last_traded_price,
         }
 
     def _read_vix(self) -> float:
@@ -389,6 +824,24 @@ def _within(t, start_str: str, end_str: str) -> bool:
 
 def _round_to_strike(spot: float, gap: int) -> int:
     return int(round(spot / gap) * gap)
+
+
+def _parse_minutes(tf: str) -> int:
+    """Parse '15m', '5m', '1m' → integer minutes. Defaults to 15 if unrecognised."""
+    if not tf:
+        return 15
+    digits = "".join(ch for ch in tf if ch.isdigit())
+    return int(digits) if digits else 15
+
+
+def _pct_for_band(band: str) -> float:
+    """Translate a velocity band label back into a representative percentage
+    so ``indicators.determine_timeframe`` can be reused unchanged."""
+    if band == "fast":
+        return config.VELOCITY_FAST_PCT + 0.01
+    if band == "moderate":
+        return config.VELOCITY_MODERATE_PCT + 0.01
+    return 0.0
 
 
 def _next_weekly_expiry(now: datetime) -> str:

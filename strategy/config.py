@@ -83,10 +83,65 @@ TF_MODERATE     = "3m"
 TF_SLOW         = "5m"
 HTF_BIAS_TF     = "15m"    # Higher timeframe used for spot direction bias.
 
-# Primary timeframe (in minutes) the state engine evaluates on every closed
-# candle. The data manager still aggregates 1/3/5/15m for indicator lookups,
-# but only this timeframe drives state transitions / cooldown decrement.
+# Entry-side timeframes the engine scans on every closed candle. Bias is
+# always read on HTF (15m), but entries fire on the faster LTFs — 1m, 3m,
+# or 5m — so the algo can react quickly when a setup forms.
+# PRIMARY_TIMEFRAME_MIN remains for backward compatibility with any legacy
+# code that wants a single timeframe to think about; new code should use
+# ENTRY_TIMEFRAMES_MIN.
 PRIMARY_TIMEFRAME_MIN       = 5
+ENTRY_TIMEFRAMES_MIN        = (1, 3, 5)
+
+# How many days of historical bars to pre-load on startup so EMAs do not
+# need to warm up from live ticks alone. Long lookbacks make the HTF bias
+# usable from the very first 15m candle of the session.
+# Dhan caps a single intraday request at 90 days, so anything larger is
+# chunked automatically.
+HISTORY_LOOKBACK_DAYS       = 180
+
+# Cooldown after any exit, expressed as wall-clock minutes rather than
+# candle counts (multi-TF scanning would over-decrement a counter).
+COOLDOWN_MINUTES            = 15
+# Longer cooldown specifically after a Premium-Delta exit so both ATM and
+# OTM premiums have time to stabilise before we look for the next setup.
+COOLDOWN_MINUTES_AFTER_DELTA = 30
+
+# Max hold time after entry, per chosen TF. The strategy times-out a trade
+# if none of the other exits have fired by then.
+MAX_HOLD_MINUTES_BY_TF      = {1: 15, 3: 30, 5: 60}
+
+# Lot sizing by chosen TF. The spec says: smaller for fast (1m), normal
+# for moderate (3m), reduced for slow (5m). Defaults are conservative;
+# tune once you have live results.
+LOTS_BY_TF                  = {1: 1, 3: 2, 5: 1}
+
+# How many strikes away from the new ATM we tolerate before re-resolving
+# the ATM CE/PE that the entry scan watches. Default 0 = re-resolve on any
+# strike change. Set to 1 to debounce minor jitter.
+ATM_REFRESH_THRESHOLD_STRIKES = 0
+
+# ── HTF (HIGHER TIMEFRAME) DIRECTIONAL BIAS ───────────────────────────────────
+# Bias is read from BOTH the deep-ITM CE and the deep-ITM PE on the HTF
+# (default 15m). Rationale:
+#   - Deep ITM premium tracks spot almost 1:1 (delta ~0.9), so the signal is
+#     dominated by direction, not by theta / vega / gamma noise.
+#   - Reading BOTH sides provides a sanity-check: ITM CE rising while ITM PE
+#     is falling = genuine bullish flow. Anything else = no trade.
+#
+# Bullish bias  : ITM_CE_close > ITM_CE_18EMA  AND  ITM_PE_close < ITM_PE_18EMA
+# Bearish bias  : ITM_CE_close < ITM_CE_18EMA  AND  ITM_PE_close > ITM_PE_18EMA
+# Conflict      : any other combination → skip the cycle
+#
+# HTF_BIAS_TF is already declared above; the rules below pick the strikes
+# and warmup window.
+
+HTF_BIAS_ITM_DEPTH          = 5     # Use ATM-5 strike for the CE leg, ATM+5 for PE
+HTF_BIAS_EMA_PERIOD         = 18    # Period of the EMA used on the deep-ITM 15m
+HTF_BIAS_MIN_CANDLES        = 25    # Don't trust bias until we have this many 15m closes
+# NOTE: ATM±5 is liquid most of the time. The known weak spot is the second
+# half of expiry day — by ~2 PM Thu, deep-ITM Nifty CE/PE quotes can go
+# stale (LTP not refreshed for minutes). If we ever start basing bias on
+# bid/ask mid we should also add a stale-quote guard here.
 
 # ── CHOPPY MARKET FILTER ──────────────────────────────────────────────────────
 # Prevents entries when premiums are not moving significantly.
@@ -150,8 +205,10 @@ NO_NEW_ENTRIES_FROM         = "14:50"  # No new entries in last 15 minutes
 COOLDOWN_CANDLES            = 3
 
 # ── LIQUIDITY CHECKS ─────────────────────────────────────────────────────────
-# Minimum OTM option premium before entry is allowed.
-MIN_OTM_PREMIUM_RUPEES      = 15.0
+# MIN_OTM_PREMIUM_RUPEES is retained for historical reference but is NOT
+# enforced anymore — the floor was excluding valid deep-OTM setups
+# especially on expiry day. Spread is the real liquidity gate.
+MIN_OTM_PREMIUM_RUPEES      = 15.0   # informational only — not applied
 
 # Maximum bid-ask spread as % of premium.
 MAX_SPREAD_PCT              = 5.0

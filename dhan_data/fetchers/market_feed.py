@@ -134,3 +134,44 @@ class DhanMarketFeed:
             except Exception as e:
                 logger.warning(f"Error while closing feed connection: {e}")
             self._feed = None
+
+    def subscribe(self, exchange_segment: str, security_id: str, subscription_code: int = 15) -> bool:
+        """Best-effort additional subscription on an already-connected feed.
+
+        The dhanhq SDK exposes ``subscribe_symbols`` on the DhanFeed object in
+        newer builds. We invoke it defensively and return False (with a
+        warning) if the method doesn't exist or raises — callers can then
+        decide whether to reconnect with the expanded instrument list.
+        """
+        if self._feed is None:
+            logger.warning("subscribe() called before connect()")
+            return False
+        ex_code = _EXCHANGE_SEGMENT_CODES.get(exchange_segment, 1)
+        instruments = [(ex_code, str(security_id), subscription_code)]
+        for attr in ("subscribe_symbols", "subscribe"):
+            method = getattr(self._feed, attr, None)
+            if callable(method):
+                try:
+                    method(instruments)
+                    logger.info("Subscribed to %s:%s on feed.", exchange_segment, security_id)
+                    return True
+                except Exception as e:
+                    logger.warning("Live subscribe via %s failed: %s", attr, e)
+                    return False
+        logger.warning("DhanFeed has no subscribe method — cannot add %s mid-session.", security_id)
+        return False
+
+    def unsubscribe(self, security_id: str) -> bool:
+        if self._feed is None:
+            return False
+        for attr in ("unsubscribe_symbols", "unsubscribe"):
+            method = getattr(self._feed, attr, None)
+            if callable(method):
+                try:
+                    method([str(security_id)])
+                    logger.info("Unsubscribed %s from feed.", security_id)
+                    return True
+                except Exception as e:
+                    logger.warning("Live unsubscribe via %s failed: %s", attr, e)
+                    return False
+        return False

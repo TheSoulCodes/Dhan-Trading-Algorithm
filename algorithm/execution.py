@@ -59,7 +59,9 @@ class PaperTrader:
         exit_premium: float,
         exit_reason: str,
     ):
-        qty = self._lot_size(context.strike)
+        lot_size = self._lot_size(context.strike)
+        lots = getattr(context, "lots", 1) or 1
+        qty = lot_size * lots
         gross_pnl = (exit_premium - context.entry_premium) * qty
         charges = (
             self.cost_model.round_trip_charges(context.entry_premium, exit_premium, qty)

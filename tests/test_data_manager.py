@@ -95,8 +95,13 @@ class TestDataManagerBucketing:
         assert closes == [100.0, 101.0, 102.0]
 
     def test_history_buffer_capped(self):
-        # Force >100 closed 1m candles → buffer should cap.
-        for minute in range(110):
-            ts = datetime(2026, 5, 15, 9, 0) + __import__("datetime").timedelta(minutes=minute, seconds=30)
+        # Push enough candles to exceed the configured cap and confirm the
+        # buffer never grows past it. We use the module's _HISTORY_LIMIT so
+        # the test tracks future config changes.
+        from algorithm.data_manager import _HISTORY_LIMIT
+        target = _HISTORY_LIMIT + 50
+        td = __import__("datetime").timedelta
+        for minute in range(target):
+            ts = datetime(2026, 5, 15, 9, 0) + td(minutes=minute, seconds=30)
             self.dm.process_tick(make_tick(100.0 + minute * 0.01, when=ts))
-        assert len(self.dm.history["13"][1]) <= 100
+        assert len(self.dm.history["13"][1]) <= _HISTORY_LIMIT

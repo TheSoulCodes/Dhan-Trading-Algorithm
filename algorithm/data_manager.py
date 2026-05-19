@@ -10,8 +10,17 @@ from algorithm.clock import Clock, RealClock
 
 logger = logging.getLogger("algorithm.data_manager")
 
-# Maximum closed candles retained per (instrument, timeframe).
-_HISTORY_LIMIT = 100
+# Maximum closed candles retained per (instrument, timeframe). Sized so a
+# multi-day EMA on any supported TF stays valid:
+#   - 2000 × 1m  ≈ 33 hours (~5 trading days)
+#   - 2000 × 15m ≈ 500 hours (~80 trading days)
+# Floats are cheap; this trades a few MB of RAM for the ability to seed
+# bias from a long lookback.
+_HISTORY_LIMIT = 2000
+
+# Dhan's intraday API caps a single request at 90 days. We chunk longer
+# lookbacks below this.
+_INTRADAY_MAX_DAYS = 90
 
 
 class Candle:
@@ -108,39 +117,85 @@ class DataManager:
 
             current_candle.add_tick(price, tick.volume or 0)
 
-    def fetch_historical_data(self, security_id: str, exchange_segment: str, days: int = 1):
+    def fetch_historical_data(
+        self,
+        security_id: str,
+        exchange_segment: str,
+        days: int = 1,
+        instrument_type: Optional[str] = None,
+    ):
         """
-        Fetches the latest 1-minute intraday candles and populates the history
-        buffers for every timeframe so that EMAs are immediately usable.
+        Fetches 1-minute intraday bars going back ``days`` calendar days and
+        populates the history buffers for every timeframe so EMAs are usable
+        from the first live candle.
+
+        ``instrument_type`` must be the Dhan code (``INDEX``, ``OPTIDX``,
+        ``FUTIDX``, ``EQUITY`` …). If not supplied we infer from the
+        exchange segment, but the inference is brittle — callers should pass
+        it explicitly when the type is known.
+
+        Long lookbacks are chunked into ≤90-day requests automatically.
         """
         try:
-            logger.info(f"Fetching historical data for {security_id} to warm up EMAs...")
+            if instrument_type is None:
+                instrument_type = _guess_instrument_type(exchange_segment)
+            logger.info(
+                "Warming up history for %s (%s, %s) lookback=%d days",
+                security_id, exchange_segment, instrument_type, days,
+            )
             client = self.data_client.rest.client
 
             now = self.clock.now()
-            today = now.strftime('%Y-%m-%d')
-            from_date = (now - timedelta(days=days)).strftime('%Y-%m-%d')
+            chunks_fetched = 0
+            bars_ingested = 0
+            cursor_start = (now - timedelta(days=days)).date()
+            cursor_end = now.date()
 
-            res = client.intraday_minute_data(
-                security_id=security_id,
-                exchange_segment=exchange_segment,
-                instrument_type="OPTIDX" if "OPT" in exchange_segment else "INDEX",
-                from_date=from_date,
-                to_date=today,
-            )
+            cursor = cursor_start
+            while cursor <= cursor_end:
+                chunk_to = min(cursor_end, cursor + timedelta(days=_INTRADAY_MAX_DAYS - 1))
+                res = self._call_intraday(
+                    client,
+                    security_id=security_id,
+                    exchange_segment=exchange_segment,
+                    instrument_type=instrument_type,
+                    from_date=cursor.strftime('%Y-%m-%d'),
+                    to_date=chunk_to.strftime('%Y-%m-%d'),
+                )
+                if isinstance(res, dict) and res.get('status') in {'success', 'Ok', 'ok'} and 'data' in res:
+                    payload = res['data']
+                    bars_ingested += len(payload.get('open') or [])
+                    self._ingest_minute_history(security_id, payload)
+                    chunks_fetched += 1
+                else:
+                    logger.warning(
+                        "Intraday chunk %s → %s for %s returned no data: %s",
+                        cursor, chunk_to, security_id, res,
+                    )
+                cursor = chunk_to + timedelta(days=1)
 
-            if res.get('status') != 'success' or 'data' not in res:
-                logger.warning(f"Failed to fetch historical data: {res}")
-                return
-
-            self._ingest_minute_history(security_id, res['data'])
             logger.info(
-                "Warmed up history for %s: %s",
-                security_id,
+                "Warmed up %s: %d chunks, %d raw bars ingested, buffers=%s",
+                security_id, chunks_fetched, bars_ingested,
                 {tf: len(self.history[security_id][tf]) for tf in self.timeframes},
             )
         except Exception as e:
             logger.warning(f"Could not fetch historical data (will warmup live): {e}")
+
+    @staticmethod
+    def _call_intraday(client, **kwargs):
+        """Invoke the SDK's intraday endpoint, falling back to a positional
+        signature for SDK versions that don't accept keyword arguments."""
+        try:
+            return client.intraday_minute_data(**kwargs)
+        except TypeError:
+            return client.intraday_minute_data(
+                kwargs["security_id"],
+                kwargs["exchange_segment"],
+                kwargs["instrument_type"],
+                kwargs["from_date"],
+                kwargs["to_date"],
+            )
 
     def _ingest_minute_history(self, security_id: str, payload):
         """
@@ -200,6 +255,21 @@ class DataManager:
     def get_closed_lows(self, instrument: str, timeframe: int, count: int) -> List[float]:
         candles = self.history[instrument].get(timeframe, [])
         return [c.low for c in candles[-count:] if c.low is not None]
+
+
+def _guess_instrument_type(exchange_segment: str) -> str:
+    """Best-effort segment → Dhan instrument_type mapping. Callers that know
+    the type should pass it explicitly to ``fetch_historical_data``."""
+    seg = (exchange_segment or "").upper()
+    if seg in {"NSE_FNO", "BSE_FNO"}:
+        return "OPTIDX"
+    if seg in {"NSE_CURRENCY", "BSE_CURRENCY"}:
+        return "OPTCUR"
+    if seg == "MCX_COMM":
+        return "FUTCOM"
+    if seg in {"NSE_EQ", "BSE_EQ"}:
+        return "EQUITY"
+    return "INDEX"
 
 
 def _parse_history_timestamp(raw) -> Optional[datetime]:
